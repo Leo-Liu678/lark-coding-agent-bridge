@@ -3,7 +3,7 @@ import { dirname } from 'node:path';
 import * as p from '@clack/prompts';
 import { runRegistrationWizard } from '../bot/wizard';
 import { detectInstalledAgents, type DetectedAgent } from '../cli/agent-detection';
-import { agentDescriptor, DEFAULT_AGENT_KIND, isAgentKind, listAgentDescriptors } from '../agent/registry';
+import { AGENT_KINDS, agentDescriptor, DEFAULT_AGENT_KIND, isAgentKind, listAgentDescriptors  } from '../agent/registry';
 import {
   createBootstrapCodexConfig,
   createBootstrapProfileConfig,
@@ -571,7 +571,7 @@ function formatAmbiguousAgentSelectionError(
 ): string {
   const lines = detected.map((agent) => `  - ${agent.kind}: ${agent.binaryPath}`);
   return [
-    '检测到多个本地 agent，请使用 --agent <claude|codex> 指定要初始化哪一个。',
+    `检测到多个本地 agent，请使用 --agent <${AGENT_KINDS.join('|')}> 指定要初始化哪一个。`,
     '已检测到：',
     ...lines,
   ].join('\n');
