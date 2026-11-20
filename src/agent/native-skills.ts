@@ -5,6 +5,8 @@ const NATIVE_SKILL_DIRS: Record<AgentKind, (() => ReadonlySet<string>) | undefin
   claude: () => claudeNativeSkillDirs(),
   // Codex lists no skills of its own.
   codex: undefined,
+  // Antigravity CLI skill discovery is managed by the CLI itself.
+  agy: undefined,
 };
 
 /** Skill directory names the agent CLI lists on its own; undefined when it lists none. */

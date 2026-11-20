@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentKind } from '../config/profile-schema';
 import { CODEX_EFFORT_LEVELS, EFFORT_LEVELS, type EffortLevel } from '../config/schema';
+import { agyActualModelLabel, agyModelOptions } from './agy/models';
 
 /**
  * Sentinel selection meaning "don't pass `--model`; let the agent CLI /
@@ -339,4 +340,9 @@ interface AgentModelCatalog {
 const MODEL_CATALOGS: Record<AgentKind, AgentModelCatalog> = {
   claude: { models: claudeModelOptions, efforts: EFFORT_LEVELS, actualModelLabel: claudeModelIdLabel },
   codex: { models: () => codexModels(), efforts: CODEX_EFFORT_LEVELS, actualModelLabel: (id) => id },
+  agy: {
+    models: (current) => agyModelOptions(DEFAULT_MODEL, current),
+    efforts: EFFORT_LEVELS,
+    actualModelLabel: agyActualModelLabel,
+  },
 };

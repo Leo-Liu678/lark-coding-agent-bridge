@@ -32,12 +32,15 @@ const SESSION_PROBES: Record<
     const home = effectiveCodexHome(profileConfig.codex);
     return home ? probeCodexSession(home, handle) : Promise.resolve(undefined);
   },
+  agy: () => Promise.resolve(undefined),
 };
 
 const KNOWLEDGE_CHECKS: Record<AgentKind, ((handle: string, cwd: string, version: string) => boolean) | undefined> = {
   claude: (handle, cwd, version) => claudeSessionHasKnowledge(handle, cwd, version),
   // Codex keeps its thread elsewhere; it always gets the full block.
   codex: undefined,
+  // Antigravity CLI stores conversations in binary protobufs; always send the full block.
+  agy: undefined,
 };
 
 /**

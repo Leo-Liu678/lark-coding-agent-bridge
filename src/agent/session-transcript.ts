@@ -18,6 +18,7 @@ const TRANSCRIPT_READERS: Record<
     const home = effectiveCodexHome(profileConfig.codex);
     return home ? readCodexTranscript(home, handle) : Promise.resolve(undefined);
   },
+  agy: () => Promise.resolve(undefined),
 };
 
 /**

@@ -42,6 +42,7 @@ export interface QuotaReadOptions {
 const QUOTA_READERS: Record<AgentKind, (profileConfig: ProfileConfig, opts: QuotaReadOptions) => Promise<QuotaReading | undefined>> = {
   claude: (_profileConfig, opts) => readClaudeQuota(opts),
   codex: (profileConfig, opts) => readCodexQuota(profileConfig.codex, opts),
+  agy: () => Promise.resolve(undefined),
 };
 
 /** A per-window ceiling on account switch lines (AgentRunOptions.accountLineCap). */

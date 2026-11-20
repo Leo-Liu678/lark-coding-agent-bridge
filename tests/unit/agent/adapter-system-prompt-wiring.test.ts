@@ -17,6 +17,7 @@ import {
   prefixBridgeSystemPrompt,
 } from '../../../src/agent/bridge-system-prompt';
 import { ClaudeAdapter } from '../../../src/agent/claude/adapter';
+import { AgyAdapter } from '../../../src/agent/agy/adapter';
 import { CodexAdapter } from '../../../src/agent/codex/adapter';
 
 interface FakeChild extends EventEmitter {
@@ -140,6 +141,37 @@ describe('CodexAdapter system prompt wiring', () => {
 
     const stdin = await readAll(child.stdin);
     expect(stdin).toBe(prefixBridgeSystemPrompt('hi', undefined));
+  });
+});
+
+describe('AgyAdapter system prompt wiring', () => {
+  it('prefixes stdin stream-json user message with the identity-aware bridge system prompt after setBotIdentity', async () => {
+    const child = fakeChild();
+    spawnMock.spawnProcess.mockReturnValue(child);
+    const adapter = new AgyAdapter({ binary: '/usr/local/bin/agy' });
+    adapter.setBotIdentity({ openId: 'ou_bot_self', name: 'Bridge' });
+
+    adapter.run({ runId: 'r1', prompt: 'hi', cwd: '/tmp' });
+
+    const raw = await readAll(child.stdin);
+    const parsed = JSON.parse(raw.trim()) as { event: string; message: { content: string } };
+    expect(parsed.event).toBe('user');
+    expect(parsed.message.content).toBe(
+      prefixBridgeSystemPrompt('hi', { openId: 'ou_bot_self', name: 'Bridge' }),
+    );
+  });
+
+  it('falls back to the base system prompt when no identity was set', async () => {
+    const child = fakeChild();
+    spawnMock.spawnProcess.mockReturnValue(child);
+    const adapter = new AgyAdapter({ binary: '/usr/local/bin/agy' });
+
+    adapter.run({ runId: 'r1', prompt: 'hi', cwd: '/tmp' });
+
+    const raw = await readAll(child.stdin);
+    const parsed = JSON.parse(raw.trim()) as { event: string; message: { content: string } };
+    expect(parsed.event).toBe('user');
+    expect(parsed.message.content).toBe(prefixBridgeSystemPrompt('hi', undefined));
   });
 });
 

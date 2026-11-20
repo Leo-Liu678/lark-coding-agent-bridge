@@ -776,7 +776,26 @@ async function handleResume(args: string, ctx: CommandContext): Promise<void> {
 const RESUME_LISTS: Record<AgentKind, (ctx: CommandContext, cwd: string, limit: number, sub: string) => Promise<void>> = {
   claude: sendClaudeResumeList,
   codex: sendCodexResumeList,
+  agy: sendAgyResumeList,
 };
+
+async function sendAgyResumeList(ctx: CommandContext, cwd: string): Promise<void> {
+  const identity = ctx.sessionCatalogIdentity;
+  const entry =
+    ctx.sessionCatalog && identity
+      ? ctx.sessionCatalog.activeFor(identity)
+      : undefined;
+  if (entry?.sessionId && identity) {
+    const nonce = issueResumeCandidate(identity, { sessionId: entry.sessionId });
+    await reply(
+      ctx,
+      `当前 Antigravity 会话可恢复。\n使用 \`/resume use ${nonce}\` 恢复（10 分钟内有效）。`,
+    );
+    return;
+  }
+  const card = resumeCard(cwd, []);
+  await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
+}
 
 async function sendCodexResumeList(ctx: CommandContext, cwd: string, limit: number): Promise<void> {
   const identity = ctx.sessionCatalogIdentity;

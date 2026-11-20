@@ -34,6 +34,7 @@ type AccountProfile = Pick<ProfileConfig, 'agentKind' | 'codex'>;
 const ACCOUNT_NAMES: Record<AgentKind, (profileConfig: AccountProfile) => Promise<string | undefined>> = {
   claude: () => claudeAccountName(),
   codex: (profileConfig) => codexAccountName(effectiveCodexHome(profileConfig.codex)),
+  agy: () => Promise.resolve(undefined),
 };
 
 /**
@@ -59,6 +60,7 @@ const ACCOUNT_REPORTS: Record<AgentKind, (profileDir: string, view: AccountNameV
     ];
   },
   codex: () => Promise.resolve(undefined),
+  agy: () => Promise.resolve(undefined),
 };
 
 /**

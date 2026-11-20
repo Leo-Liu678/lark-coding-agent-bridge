@@ -1,5 +1,6 @@
 import { claudeAccountPool } from '../agent/claude/accounts';
 import { ClaudeAdapter } from '../agent/claude/adapter';
+import { AgyAdapter } from '../agent/agy/adapter';
 import { CodexAdapter } from '../agent/codex/adapter';
 import type { LarkChannelEnvContext } from '../agent/lark-channel-env';
 import { AgentPreflightError, type AgentAvailability } from '../agent/preflight';
@@ -66,6 +67,10 @@ const ADAPTER_FACTORIES: Record<AgentKind, (profileConfig: ProfileConfig, ctx: A
       larkChannel: ctx.larkChannel,
     });
   },
+  agy: (_profileConfig, ctx) =>
+    new AgyAdapter({
+      larkChannel: ctx.larkChannel,
+    }),
 };
 
 export async function checkRuntimeAgentAvailability(agent: AgentAdapter): Promise<AgentAvailability> {

@@ -18,7 +18,7 @@
  * See CLAUDE.md → "Adding an agent".
  */
 
-export const AGENT_KINDS = ['claude', 'codex'] as const;
+export const AGENT_KINDS = ['claude', 'codex', 'agy'] as const;
 
 export type AgentKind = (typeof AGENT_KINDS)[number];
 
@@ -124,6 +124,24 @@ export const AGENT_DESCRIPTORS: Readonly<Record<AgentKind, AgentDescriptor>> = {
     // The app-server transport keeps the conversation's process for the next
     // message instead of paying Codex start-up again.
     idleKeepAliveMs: 10 * 60_000,
+    planQuota: false,
+  },
+  agy: {
+    kind: 'agy',
+    displayName: 'Antigravity CLI',
+    command: 'agy',
+    commandEnv: 'LARK_CHANNEL_AGY_BIN',
+    provider: 'google',
+    sessionHandle: 'sessionId',
+    scopeSessionStore: true,
+    finalReply: 'stream',
+    imageArgs: false,
+    accessControl: 'permission-mode',
+    promptInjection: 'stdin-prefix',
+    legacyCallbackMarkers: [],
+    effortDefaultHint: '「跟随默认」= 不传 --effort（由所选模型默认决定）',
+    exitGraceMs: 10_000,
+    idleKeepAliveMs: 0,
     planQuota: false,
   },
 };
