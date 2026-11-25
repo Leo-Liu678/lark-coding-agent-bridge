@@ -126,7 +126,7 @@ export function ProfileDetail({ profile, onChanged }: { profile: string; onChang
         </CardContent>
       </Card>
 
-      <ConfigView profile={profile} />
+      <ConfigView profile={profile} onSaved={() => { void loadRuntime(); onChanged?.(); }} />
 
       <Dialog open={confirm} onOpenChange={(o) => !o && setConfirm(false)}>
         <DialogContent>

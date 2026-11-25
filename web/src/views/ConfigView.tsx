@@ -37,7 +37,7 @@ import { toast } from "@/components/ui/sonner";
 import { DreamCard } from "./DreamCard";
 import { KnowledgeCard, SkillLibrariesCard } from "./KnowledgeCards";
 
-export function ConfigView({ profile }: { profile: string }) {
+export function ConfigView({ profile, onSaved }: { profile: string; onSaved?: () => void }) {
   const [cfg, setCfg] = useState<ConfigData | null>(null);
   const [saving, setSaving] = useState(false);
   // Bumped after a save so cards showing derived state (the dream switch) reload.
@@ -75,11 +75,32 @@ export function ConfigView({ profile }: { profile: string }) {
     setCfg({ ...cfg, [k]: v });
   const team = cfg.mode === "team";
 
+  const setAgent = (nextKind: string) => {
+    if (!cfg) return;
+    const target = cfg.agents?.find((a) => a.kind === nextKind);
+    if (!target) {
+      set("agentKind", nextKind);
+      return;
+    }
+    const nextModel = target.models.some((m) => m.value === cfg.model) ? cfg.model : "default";
+    const nextEffort = target.effortOptions.some((o) => o.value === cfg.effort) ? cfg.effort : "";
+    setCfg({
+      ...cfg,
+      agentKind: target.kind,
+      models: target.models,
+      model: nextModel,
+      effortOptions: target.effortOptions,
+      effort: nextEffort,
+      effortHint: target.effortHint,
+    });
+  };
+
   async function save() {
     if (!cfg) return;
     setSaving(true);
     try {
       const next = await apiPost<ConfigData>(`/api/config?profile=${encodeURIComponent(profile)}`, {
+        agentKind: cfg.agentKind,
         mode: cfg.mode,
         meeting: cfg.meeting,
         model: cfg.model,
@@ -98,6 +119,7 @@ export function ConfigView({ profile }: { profile: string }) {
       });
       setCfg(next);
       setSavedCount((n) => n + 1);
+      onSaved?.();
       toast.success(next.live ? "已保存，立即生效" : "已保存，下次启动该 profile 生效");
     } catch (e) {
       toast.error(String((e as Error).message ?? e));
@@ -152,6 +174,18 @@ export function ConfigView({ profile }: { profile: string }) {
       <Card>
         <CardHeader><CardTitle>回复与运行</CardTitle></CardHeader>
         <CardContent className="space-y-4">
+          {cfg.agents && cfg.agents.length > 0 && (
+            <Field label="Agent（执行引擎）" hint="切换后保存会自动重连生效，模型列表随之切换。">
+              <SelectRow
+                value={cfg.agentKind}
+                onChange={setAgent}
+                options={cfg.agents.map((a) => [
+                  a.kind,
+                  a.isDefault ? `${a.displayName}（默认）` : a.displayName,
+                ])}
+              />
+            </Field>
+          )}
           <Field label="模型">
             <SelectRow value={cfg.model} onChange={(v) => set("model", v)}
               options={cfg.models.map((m) => [m.value, m.label])} />

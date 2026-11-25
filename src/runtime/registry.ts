@@ -167,17 +167,25 @@ export async function unregister(id: string, registryFile: string = paths.proces
  */
 export async function updateEntry(
   id: string,
-  patch: Partial<Pick<ProcessEntry, 'appId' | 'tenant' | 'configPath' | 'botName'>>,
+  patch: Partial<Pick<ProcessEntry, 'appId' | 'tenant' | 'agentKind' | 'configPath' | 'botName'>>,
   registryFile: string = paths.processesFile,
 ): Promise<void> {
   await withRegistryFileLock(registryFile, async () => {
-    const { entries: live, pruned } = await readForWriteState(registryFile);
+    const raw = readRaw(registryFile);
     let changed = false;
-    const next = live.map((e) => {
+    const patched = raw.entries.map((e) => {
       if (e.id !== id) return e;
       changed = true;
       return { ...e, ...patch };
     });
+    const checks = await Promise.all(
+      patched.map(async (entry) => ({
+        entry,
+        stale: await isEntryStale(entry, registryFile),
+      })),
+    );
+    const next = checks.filter(({ stale }) => !stale).map(({ entry }) => entry);
+    const pruned = next.length !== raw.entries.length;
     if (!changed && !pruned) return;
     await writeAtomic(next, registryFile);
   });

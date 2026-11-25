@@ -5,7 +5,17 @@ import { basename, dirname, isAbsolute } from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { agentAccountsReport, agentAccountsTable, switchAgentAccount } from '../agent/account';
 import { agentCapability } from '../agent/capability';
-import { agentDescriptor, type AgentKind } from '../agent/registry';
+import { formatAgentPreflightDiagnostic } from '../agent/preflight';
+import {
+  AGENT_KINDS,
+  agentDescriptor,
+  DEFAULT_AGENT_KIND,
+  isAgentKind,
+  listAgentDescriptors,
+  type AgentKind,
+} from '../agent/registry';
+import { detectInstalledAgents } from '../cli/agent-detection';
+import { checkRuntimeAgentAvailability, createRuntimeAgent } from '../runtime/agent-runtime';
 import {
   emptyTotals,
   formatTokens,
@@ -47,6 +57,7 @@ import {
   accountSuccessCard,
 } from '../card/account-cards';
 import {
+  configAgentSwitchedCard,
   configCancelledCard,
   configFailedCard,
   configFormCard,
@@ -843,7 +854,7 @@ async function sendClaudeResumeList(ctx: CommandContext, cwd: string, limit: num
     : (await listClaudeResumeHistory(ctx, cwd, RESUME_SCAN_LIMIT))
         .filter((s) => own.has(s.sessionId))
         .slice(0, limit);
-  const currentSession = ctx.sessions.getRaw(ctx.scope);
+  const currentSession = ctx.sessions.getForAgent(ctx.scope, ctx.controls.profileConfig.agentKind);
   const identity = ctx.sessionCatalogIdentity;
   const entries = sessions.map((s) => ({
     sessionId: identity
@@ -876,7 +887,9 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
         policyFingerprint: identity.policyFingerprint,
         [handleField]: handle,
       });
-      if (descriptor.scopeSessionStore) ctx.sessions.set(ctx.scope, handle, identity.cwdRealpath);
+      if (descriptor.scopeSessionStore) {
+        ctx.sessions.set(ctx.scope, handle, identity.cwdRealpath, identity.agentId);
+      }
       await reply(ctx, RESUME_APPLIED_REPLY);
       return;
     }
@@ -891,7 +904,7 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
       return;
     }
     ctx.activeRuns.interrupt(ctx.scope);
-    ctx.sessions.set(ctx.scope, sessionId, identity.cwdRealpath);
+    ctx.sessions.set(ctx.scope, sessionId, identity.cwdRealpath, identity.agentId);
     await reply(ctx, RESUME_APPLIED_REPLY);
     return;
   }
@@ -907,7 +920,7 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
     return;
   }
   ctx.activeRuns.interrupt(ctx.scope);
-  ctx.sessions.set(ctx.scope, sessionId, cwd);
+  ctx.sessions.set(ctx.scope, sessionId, cwd, ctx.controls.profileConfig.agentKind);
   await reply(ctx, RESUME_APPLIED_REPLY);
 }
 
@@ -961,7 +974,7 @@ const RESUME_SCAN_LIMIT = 200;
 /** Claude sessions this chat has used: its current one and any it moved on from. */
 function scopeSessionIds(ctx: CommandContext): Set<string> {
   const ids = new Set<string>();
-  const current = ctx.sessions.getRaw(ctx.scope)?.sessionId;
+  const current = ctx.sessions.getForAgent(ctx.scope, ctx.controls.profileConfig.agentKind)?.sessionId;
   if (current) ids.add(current);
   for (const entry of ctx.sessionCatalog?.entries() ?? []) {
     if (entry.scopeId === ctx.scope && entry.agentId === ctx.controls.profileConfig.agentKind && entry.sessionId) {
@@ -1085,16 +1098,15 @@ async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
     await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
     return;
   }
-  const sess = ctx.sessions.getRaw(ctx.scope);
-  // Scope-store agents report the scope's session (and whether its cwd went
-  // stale); the rest report the catalog entry for the current context.
   const descriptor = agentDescriptor(ctx.controls.profileConfig.agentKind);
+  const sess = ctx.sessions.getForAgent(ctx.scope, descriptor.kind);
   const catalogEntry =
-    !descriptor.scopeSessionStore && ctx.sessionCatalog && ctx.sessionCatalogIdentity
+    ctx.sessionCatalog && ctx.sessionCatalogIdentity
       ? ctx.sessionCatalog.activeFor(ctx.sessionCatalogIdentity)
       : undefined;
-  const sessionId = descriptor.scopeSessionStore ? sess?.sessionId : catalogEntry?.[descriptor.sessionHandle];
-  const sessionStale = descriptor.scopeSessionStore && Boolean(cwd && sess && sess.cwd !== cwd);
+  const catalogHandle = catalogEntry?.[descriptor.sessionHandle];
+  const sessionId = descriptor.scopeSessionStore ? (catalogHandle ?? sess?.sessionId) : catalogHandle;
+  const sessionStale = descriptor.scopeSessionStore && !catalogHandle && Boolean(cwd && sess && sess.cwd !== cwd);
   const card = statusCard({
     profileName: ctx.controls.profile,
     cwd,
@@ -1102,7 +1114,11 @@ async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
     emptySessionText: descriptor.scopeSessionStore ? undefined : '(未建立)',
     sessionStale,
     ...(sessionId && !sessionStale
-      ? await sessionContextStatus(ctx, sessionId, (descriptor.scopeSessionStore ? sess?.cwd : undefined) ?? cwd)
+      ? await sessionContextStatus(
+          ctx,
+          sessionId,
+          (descriptor.scopeSessionStore && !catalogHandle ? sess?.cwd : undefined) ?? cwd,
+        )
       : {}),
     agentName: ctx.agent.displayName,
     runtimeAccess: runtimeAccessStatus(ctx.controls.profileConfig),
@@ -3610,7 +3626,9 @@ async function removeGroupById(ctx: CommandContext, rawId: string): Promise<void
 // ────────────── /config — preferences form ──────────────
 
 async function handleConfig(args: string, ctx: CommandContext): Promise<void> {
-  const sub = args.trim().split(/\s+/)[0] ?? '';
+  const parts = args.trim().split(/\s+/).filter(Boolean);
+  const sub = parts[0] ?? '';
+  const rest = parts.slice(1).join(' ').trim();
   switch (sub) {
     case '':
       return showConfigForm(ctx);
@@ -3618,19 +3636,22 @@ async function handleConfig(args: string, ctx: CommandContext): Promise<void> {
       return submitConfig(ctx);
     case 'cancel':
       return cancelConfig(ctx);
+    case 'agent':
+      return handleConfigAgent(rest, ctx);
     default:
-      await reply(ctx, '用法:`/config`');
+      await reply(ctx, `用法：\`/config\` 或 \`/config agent <${AGENT_KINDS.join('|')}>\``);
   }
 }
 
 async function showConfigForm(ctx: CommandContext): Promise<void> {
-  await Promise.all([
+  const [, , detectedAgents] = await Promise.all([
     ctx.controls.refreshOwner(ctx.channel).catch(() => {}),
     fetchKnownChats(ctx.channel)
       .then((chats) => {
         if (chats.length > 0) ctx.controls.knownChats = chats;
       })
       .catch(() => {}),
+    detectInstalledAgents().catch(() => []),
   ]);
 
   const ms = getRunIdleTimeoutMs(ctx.controls.cfg);
@@ -3642,6 +3663,7 @@ async function showConfigForm(ctx: CommandContext): Promise<void> {
   const consoleUrl = sidecar && isAlive(sidecar.pid) ? sidecar.url : undefined;
   const card = configFormCard({
     agentKind: ctx.controls.profileConfig.agentKind,
+    availableAgents: detectedAgents.map((a) => a.kind),
     mode: ctx.controls.profileConfig.mode,
     model: normalizeModelSelection(
       ctx.controls.profileConfig.agentKind,
@@ -3670,6 +3692,163 @@ async function showConfigForm(ctx: CommandContext): Promise<void> {
   });
   if (ctx.fromCardAction) await recallMessage(ctx, ctx.msg.messageId);
   await sendManagedCard(ctx.channel, ctx.msg.chatId, card, commandReplyOptions(ctx));
+}
+
+async function checkTargetAgentAvailability(
+  ctx: CommandContext,
+  nextAgentKind: AgentKind,
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  const candidateProfile = configOps.profileConfigWithAgentKind(ctx.controls.profileConfig, nextAgentKind);
+  const appPaths = commandProfilePaths(ctx);
+  const candidateAgent = createRuntimeAgent(candidateProfile, {
+    ...appPaths,
+    configPath: ctx.controls.configPath,
+  });
+  const availability = await checkRuntimeAgentAvailability(candidateAgent);
+  if (availability.ok) return { ok: true };
+  return { ok: false, message: formatAgentPreflightDiagnostic(availability.diagnostic) };
+}
+
+function scheduleAgentSwitchRestart(ctx: CommandContext): void {
+  const restart = ctx.controls.restart;
+  // Give the user 1.5s to read the confirmation card/reply before tearing down
+  // the current channel and reconnecting with the newly selected agent adapter.
+  setTimeout(() => {
+    void restart().catch((err) => {
+      log.fail('command', err, { step: 'config.agent-restart' });
+    });
+  }, 1500);
+}
+
+async function handleConfigAgent(rawKind: string, ctx: CommandContext): Promise<void> {
+  const currentKind = ctx.controls.profileConfig.agentKind;
+  const currentName = agentDescriptor(currentKind).displayName;
+  const kindInput = rawKind.trim().toLowerCase();
+
+  if (!kindInput) {
+    const choices = listAgentDescriptors()
+      .map((d) => {
+        const mark = d.kind === currentKind ? ' ← 当前' : '';
+        const def = d.kind === DEFAULT_AGENT_KIND ? '（默认）' : '';
+        return `- \`${d.kind}\`：${d.displayName}${def}${mark}`;
+      })
+      .join('\n');
+    await reply(
+      ctx,
+      `当前 Agent：**${currentName}**（\`${currentKind}\`）\n\n` +
+        `可选：\n${choices}\n\n` +
+        `切换：\`/config agent <${AGENT_KINDS.join('|')}>\`，或发 \`/config\` 点按钮一键切换。`,
+    );
+    return;
+  }
+
+  if (!isAgentKind(kindInput)) {
+    await reply(
+      ctx,
+      `❌ 不支持的 Agent：\`${rawKind.trim()}\`。\n可选：${AGENT_KINDS.map((k) => `\`${k}\`（${agentDescriptor(k).displayName}）`).join(' / ')}`,
+    );
+    return;
+  }
+
+  const nextAgentKind: AgentKind = kindInput;
+  if (nextAgentKind === currentKind) {
+    if (ctx.fromCardAction) {
+      const formMsgId = ctx.msg.messageId;
+      void (async () => {
+        await new Promise((r) => setTimeout(r, FORM_SETTLE_MS));
+        await showResultCardInPlace(ctx, formMsgId, configFailedCard(`当前已经是 ${currentName}，无需切换。`));
+      })();
+    } else {
+      await reply(ctx, `当前已经是 **${currentName}**（\`${currentKind}\`），无需切换。`);
+    }
+    return;
+  }
+
+  const runSwitch = async (waitForSettle?: () => Promise<void>): Promise<void> => {
+    const check = await checkTargetAgentAvailability(ctx, nextAgentKind);
+    if (!check.ok) {
+      log.warn('command', 'config-agent-unavailable', { from: currentKind, to: nextAgentKind });
+      if (ctx.fromCardAction) {
+        await waitForSettle?.();
+        await showResultCardInPlace(ctx, ctx.msg.messageId, configFailedCard(check.message));
+      } else {
+        await reply(ctx, check.message);
+      }
+      return;
+    }
+
+    const hadModel = Boolean(
+      ctx.controls.cfg.preferences?.model && ctx.controls.cfg.preferences.model !== DEFAULT_MODEL,
+    );
+    const prevEffort = getEffort(ctx.controls.cfg);
+    const nextEffort =
+      prevEffort && supportedEfforts(nextAgentKind).includes(prevEffort) ? prevEffort : undefined;
+    const nextPreferences: AppPreferences = {
+      ...(ctx.controls.cfg.preferences ?? {}),
+      model: undefined,
+      effort: nextEffort,
+    };
+
+    try {
+      await savePreferencesConfig(
+        ctx,
+        nextPreferences,
+        getRequireMentionInGroup(ctx.controls.cfg),
+        ctx.controls.profileConfig.larkCli.identityPreset,
+        ctx.controls.profileConfig.mode,
+        ctx.controls.profileConfig.approvals.enabled,
+        nextAgentKind,
+      );
+    } catch (err) {
+      log.fail('command', err, { step: 'config.agent-save' });
+      reportMetric('command_fail', 1, { step: 'config.agent-save' });
+      const msg = err instanceof Error ? err.message : String(err);
+      if (ctx.fromCardAction) {
+        await waitForSettle?.();
+        await showResultCardInPlace(ctx, ctx.msg.messageId, configFailedCard(`配置未写入：${msg}`));
+      } else {
+        await reply(ctx, `❌ 切换失败：${msg}`);
+      }
+      return;
+    }
+
+    log.info('command', 'config-agent-switched', { from: currentKind, to: nextAgentKind });
+    if (ctx.fromCardAction) {
+      await waitForSettle?.();
+      await showResultCardInPlace(
+        ctx,
+        ctx.msg.messageId,
+        configAgentSwitchedCard({
+          previousAgentKind: currentKind,
+          agentKind: nextAgentKind,
+          modelReset: hadModel,
+        }),
+      );
+    } else {
+      const nextName = agentDescriptor(nextAgentKind).displayName;
+      await reply(
+        ctx,
+        `✅ 已切换 Agent：**${currentName}** → **${nextName}**（\`${nextAgentKind}\`）` +
+          `${hadModel ? '，模型已重置为「跟随默认」' : ''}。\n` +
+          '正在自动重连生效，稍后可发 `/config` 选择模型或 `/status` 确认。',
+      );
+    }
+    scheduleAgentSwitchRestart(ctx);
+  };
+
+  if (ctx.fromCardAction) {
+    const submittedAt = Date.now();
+    const waitForSettle = async (): Promise<void> => {
+      const elapsed = Date.now() - submittedAt;
+      if (elapsed < FORM_SETTLE_MS) {
+        await new Promise<void>((r) => setTimeout(r, FORM_SETTLE_MS - elapsed));
+      }
+    };
+    void runSwitch(waitForSettle);
+    return;
+  }
+
+  await runSwitch();
 }
 
 async function showResultCardInPlace(
@@ -3709,29 +3888,40 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       : getMessageReplyMode(ctx.controls.cfg);
   const rawTools = String(fv.show_tool_calls ?? '').trim();
   const showToolCalls = rawTools !== 'hide';
-  // Parse the model picker. Unexpected / empty values keep the current
-  // selection. Store `undefined` for the "default" sentinel to keep config
-  // tidy (resolveModelArg treats both the same way).
-  const agentKind = ctx.controls.profileConfig.agentKind;
+  // Parse the agent & model pickers. When the user switches `agent_kind` on
+  // the Feishu form, the sibling `model` select still held the previous
+  // agent's catalog, so reset `model` to default instead of forwarding a
+  // cross-agent slug. Store `undefined` for the "default" sentinel to keep
+  // config tidy (resolveModelArg treats both the same way).
+  const previousAgentKind = ctx.controls.profileConfig.agentKind;
+  const rawAgentKind = String(fv.agent_kind ?? '').trim();
+  const agentKind: AgentKind = isAgentKind(rawAgentKind) ? rawAgentKind : previousAgentKind;
+  const agentKindChanged = agentKind !== previousAgentKind;
   const rawModel = String(fv.model ?? '').trim();
   const modelValid =
+    !agentKindChanged &&
     rawModel !== '' &&
     // Passing the submitted value as `current` also accepts a well-formed pinned
     // Claude id (e.g. `claude-opus-5-5`) that the alias picker no longer lists.
     supportedModels(agentKind, rawModel).some((m) => m.value === rawModel);
-  const modelSelection = modelValid
-    ? rawModel
-    : normalizeModelSelection(agentKind, ctx.controls.cfg.preferences?.model);
+  const modelSelection = agentKindChanged
+    ? DEFAULT_MODEL
+    : modelValid
+      ? rawModel
+      : normalizeModelSelection(agentKind, ctx.controls.cfg.preferences?.model);
   const model = modelSelection === DEFAULT_MODEL ? undefined : modelSelection;
   // Absent/empty means "follow default"; a level outside this agent's own
-  // list (e.g. Codex-only `ultra` on a claude form) keeps the current value.
+  // list (e.g. Codex-only `ultra` on a claude form) drops to default on an
+  // agent switch or keeps the current value otherwise.
   const rawEffort = String(fv.effort ?? '').trim();
   const effort: EffortLevel | undefined =
     rawEffort === ''
       ? undefined
       : supportedEfforts(agentKind).includes(rawEffort as EffortLevel)
         ? (rawEffort as EffortLevel)
-        : getEffort(ctx.controls.cfg);
+        : agentKindChanged
+          ? undefined
+          : getEffort(ctx.controls.cfg);
   const rawCotMessages = String(fv.cot_messages ?? '').trim();
   const cotMessages =
     rawCotMessages === 'brief'
@@ -3847,7 +4037,17 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
 
     let failureStep = 'config.save';
     let larkCliPolicyApplied = false;
+    let customFailureMessage: string | undefined;
     try {
+      if (agentKindChanged) {
+        failureStep = 'config.agent-preflight';
+        const availability = await checkTargetAgentAvailability(ctx, agentKind);
+        if (!availability.ok) {
+          customFailureMessage = availability.message;
+          throw new Error(availability.message);
+        }
+        failureStep = 'config.save';
+      }
       if (larkCliIdentityChanged) {
         failureStep = 'config.lark-cli-policy';
         const applied = await applyConfigLarkCliIdentityPolicy(ctx, nextEffectiveIdentity);
@@ -3857,10 +4057,27 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
         larkCliPolicyApplied = true;
         failureStep = 'config.save';
       }
-      await savePreferencesConfig(ctx, nextPreferences, requireMentionInGroup, larkCliIdentity, mode, approvalsEnabled);
+      await savePreferencesConfig(
+        ctx,
+        nextPreferences,
+        requireMentionInGroup,
+        larkCliIdentity,
+        mode,
+        approvalsEnabled,
+        agentKindChanged ? agentKind : undefined,
+      );
     } catch (err) {
       let rollbackFailed = false;
-      if (larkCliIdentityChanged) {
+      if (larkCliIdentityChanged && larkCliPolicyApplied) {
+        const rolledBack = await applyConfigLarkCliIdentityPolicy(ctx, previousEffectiveIdentity);
+        if (!rolledBack) {
+          rollbackFailed = true;
+          log.warn('command', 'lark-cli-identity-policy-rollback-failed', {
+            profile: ctx.controls.profile,
+            identity: previousEffectiveIdentity,
+          });
+        }
+      } else if (larkCliIdentityChanged && failureStep === 'config.lark-cli-policy') {
         const rolledBack = await applyConfigLarkCliIdentityPolicy(ctx, previousEffectiveIdentity);
         if (!rolledBack) {
           rollbackFailed = true;
@@ -3876,12 +4093,16 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       await showResultCardInPlace(
         ctx,
         formMsgId,
-        configFailedCard(configFailureMessage(failureStep, rollbackFailed, larkCliPolicyApplied)),
+        configFailedCard(
+          customFailureMessage ?? configFailureMessage(failureStep, rollbackFailed, larkCliPolicyApplied),
+        ),
       );
       return;
     }
 
     log.info('command', 'config-saved', {
+      agentKind,
+      ...(agentKindChanged ? { previousAgentKind } : {}),
       mode,
       effort: effort ?? 'default',
       messageReply,
@@ -3906,6 +4127,7 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       formMsgId,
       configSavedCard({
         agentKind,
+        agentKindChanged,
         mode,
         model: modelSelection,
         effort,
@@ -3927,6 +4149,10 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
         knownChats: ctx.controls.knownChats ?? [],
       }),
     );
+
+    if (agentKindChanged) {
+      scheduleAgentSwitchRestart(ctx);
+    }
 
     // "群里不需要 @ bot" only works if the app can actually receive non-@
     // group messages (`im:message.group_msg`). When the user opts in, verify
@@ -4031,6 +4257,7 @@ async function savePreferencesConfig(
   larkCliIdentity: ProfileConfig['larkCli']['identityPreset'],
   mode: ProfileMode,
   approvalsEnabled: boolean,
+  agentKind?: AgentKind,
 ): Promise<void> {
   return configOps.savePreferencesConfig(
     ctx.controls,
@@ -4038,7 +4265,7 @@ async function savePreferencesConfig(
     requireMentionInGroup,
     larkCliIdentity,
     mode,
-    { approvalsEnabled },
+    { approvalsEnabled, ...(agentKind ? { agentKind } : {}) },
   );
 }
 

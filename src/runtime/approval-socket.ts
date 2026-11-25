@@ -1,4 +1,4 @@
-import { existsSync, unlinkSync } from 'node:fs';
+import { existsSync, statSync, unlinkSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -15,10 +15,12 @@ import { callNeedsApproval, summarizeToolCall, type ApprovalBroker } from './app
 export class ApprovalSocketServer {
   readonly path: string;
   private readonly server: Server;
+  private readonly ino: number | undefined;
 
-  private constructor(path: string, server: Server) {
+  private constructor(path: string, server: Server, ino: number | undefined) {
     this.path = path;
     this.server = server;
+    this.ino = ino;
   }
 
   static async listen(broker: ApprovalBroker, profileDir: string, name: string): Promise<ApprovalSocketServer> {
@@ -64,7 +66,8 @@ export class ApprovalSocketServer {
         resolve();
       });
     });
-    return new ApprovalSocketServer(path, server);
+    const ino = process.platform !== 'win32' ? statIno(path) : undefined;
+    return new ApprovalSocketServer(path, server, ino);
   }
 
   /** Shell command Claude runs for the PreToolUse hook of one gated run. */
@@ -75,12 +78,24 @@ export class ApprovalSocketServer {
   async close(): Promise<void> {
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
     if (process.platform !== 'win32' && existsSync(this.path)) {
+      // Only remove the socket file if it still belongs to this listener —
+      // connect-before-disconnect reconnects bind a replacement at the same path
+      // before closing the old server.
+      if (this.ino !== undefined && statIno(this.path) !== this.ino) return;
       try {
         unlinkSync(this.path);
       } catch {
         // already gone
       }
     }
+  }
+}
+
+function statIno(path: string): number | undefined {
+  try {
+    return statSync(path).ino;
+  } catch {
+    return undefined;
   }
 }
 

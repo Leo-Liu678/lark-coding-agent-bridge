@@ -2,16 +2,20 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { resolveAppPaths } from '../../../src/config/app-paths';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
 import {
   createRootConfig,
   loadRootConfig,
   saveRootConfig,
 } from '../../../src/config/profile-store';
+import { readRuntimeLockMeta } from '../../../src/runtime/locks';
+import { readAndPrune } from '../../../src/runtime/registry';
 import { Supervisor } from '../../../src/runtime/supervisor';
 
 const roots: string[] = [];
 const started: string[] = [];
+const startedAgents: string[] = [];
 const disconnected: string[] = [];
 let root: string;
 let sup: Supervisor;
@@ -24,6 +28,7 @@ function app(id: string) {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const stubStartChannel: any = async (deps: any) => {
   started.push(deps.appPaths.profile);
+  startedAgents.push(deps.agent.id);
   return {
     channel: { botIdentity: { name: `bot-${deps.appPaths.profile}` } },
     disconnect: async () => {
@@ -34,6 +39,7 @@ const stubStartChannel: any = async (deps: any) => {
 
 beforeEach(async () => {
   started.length = 0;
+  startedAgents.length = 0;
   disconnected.length = 0;
   root = await mkdtemp(join(tmpdir(), 'bridge-sup-'));
   roots.push(root);
@@ -95,5 +101,39 @@ describe('Supervisor', () => {
     await sup.startProfile('claude');
     await sup.startProfile('claude');
     expect(started.filter((p) => p === 'claude')).toHaveLength(1);
+  });
+
+  it('switches agentKind in place on restartProfile and keeps locks + process registry aligned', async () => {
+    await sup.startProfile('claude');
+    expect(sup.list()[0]?.agentKind).toBe('claude');
+    expect(startedAgents).toEqual(['claude']);
+
+    const configPath = join(root, 'config.json');
+    const rc = (await loadRootConfig(configPath))!;
+    rc.profiles.claude!.agentKind = 'agy';
+    await saveRootConfig(rc, configPath);
+
+    await sup.restartProfile('claude');
+
+    expect(startedAgents).toEqual(['claude', 'agy']);
+    expect(sup.list()[0]?.agentKind).toBe('agy');
+    const appPaths = resolveAppPaths({ rootDir: root, profile: 'claude' });
+    const profileMeta = await readRuntimeLockMeta(appPaths.profileLockFile);
+    const appMeta = await readRuntimeLockMeta(appPaths.appLockFile('cli_a'));
+    expect(profileMeta?.agentKind).toBe('agy');
+    expect(appMeta?.agentKind).toBe('agy');
+    const entries = readAndPrune(appPaths.userRegistryFile);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.agentKind).toBe('agy');
+
+    // Switch back to default claude seamlessly.
+    const rc2 = (await loadRootConfig(configPath))!;
+    rc2.profiles.claude!.agentKind = 'claude';
+    await saveRootConfig(rc2, configPath);
+
+    await sup.restartProfile('claude');
+    expect(startedAgents).toEqual(['claude', 'agy', 'claude']);
+    expect(sup.list()[0]?.agentKind).toBe('claude');
+    expect(readAndPrune(appPaths.userRegistryFile)[0]?.agentKind).toBe('claude');
   });
 });

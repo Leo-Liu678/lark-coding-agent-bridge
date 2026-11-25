@@ -246,8 +246,8 @@ export async function handleCommentMention(deps: CommentDeps): Promise<void> {
       const resumeHandle = !canResumeAgentSession
         ? undefined
         : descriptor.scopeSessionStore
-          ? sessions.resumeFor(docSessionScopeId, cwdRealpath) ??
-            sessions.resumeFor(legacyDocSessionScopeId, cwdRealpath)
+          ? sessions.resumeFor(docSessionScopeId, cwdRealpath, capability.agentId) ??
+            sessions.resumeFor(legacyDocSessionScopeId, cwdRealpath, capability.agentId)
           : catalogEntry?.[descriptor.sessionHandle];
       const sessionId = descriptor.sessionHandle === 'sessionId' ? resumeHandle : undefined;
       const threadId = descriptor.sessionHandle === 'threadId' ? resumeHandle : undefined;
@@ -346,7 +346,7 @@ export async function handleCommentMention(deps: CommentDeps): Promise<void> {
           });
           const docHandle = e.type === 'system' ? e[descriptor.sessionHandle] : undefined;
           if (descriptor.scopeSessionStore && docHandle) {
-            sessions.set(docSessionScopeId, docHandle, policy.cwdRealpath);
+            sessions.set(docSessionScopeId, docHandle, policy.cwdRealpath, capability.agentId);
           }
           switch (e.type) {
             case 'text':

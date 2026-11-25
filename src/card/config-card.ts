@@ -1,4 +1,4 @@
-import { agentDescriptor } from '../agent/registry';
+import { agentDescriptor, DEFAULT_AGENT_KIND, listAgentDescriptors } from '../agent/registry';
 import { modelLabel, supportedEfforts, supportedModels } from '../agent/models';
 import type { KnownChat } from '../bot/lark-info';
 import type { AgentKind, LarkCliIdentityPreset, ProfileMode } from '../config/profile-schema';
@@ -7,6 +7,10 @@ import { EFFORT_LEVEL_LABELS, type CotMessagesMode, type EffortLevel, type Messa
 export interface ConfigFormOpts {
   /** Profile's agent kind — decides which model catalog the picker shows. */
   agentKind: AgentKind;
+  /** Installed local agents shown on the one-click switch bar; omits missing ones when non-empty. */
+  availableAgents?: AgentKind[];
+  /** True on the saved card when this submit switched `agentKind` (triggers reconnect). */
+  agentKindChanged?: boolean;
   /** Deployment mode: 'personal' (default) or 'team'. */
   mode: ProfileMode;
   /** Current model selection (a value from {@link supportedModels}). */
@@ -230,6 +234,15 @@ export function configFormCard(opts: ConfigFormOpts): object {
     },
   ];
 
+  const descriptors = listAgentDescriptors();
+  const quickPool =
+    opts.availableAgents && opts.availableAgents.length > 0
+      ? descriptors.filter((d) => opts.availableAgents!.includes(d.kind))
+      : descriptors;
+  const quickTargets = quickPool.filter((d) => d.kind !== opts.agentKind);
+  const defaultAgentName = agentDescriptor(DEFAULT_AGENT_KIND).displayName;
+  const currentAgentName = agentDescriptor(opts.agentKind).displayName;
+
   return {
     schema: '2.0',
     config: { summary: { content: '偏好设置' } },
@@ -253,12 +266,66 @@ export function configFormCard(opts: ConfigFormOpts): object {
               { tag: 'hr' },
             ]
           : []),
+        sectionBlock('grey-50', [
+          {
+            tag: 'markdown',
+            content:
+              `🤖 **当前 Agent：${currentAgentName}**（\`${opts.agentKind}\`）\n` +
+              `<font color="grey">点下方按钮一键切换并自动重连生效（默认 ${defaultAgentName}，切换后模型重置为跟随默认）</font>`,
+          },
+          ...(quickTargets.length > 0
+            ? [
+                {
+                  tag: 'column_set',
+                  flex_mode: 'flow',
+                  horizontal_spacing: 'small',
+                  columns: quickTargets.map((d) => ({
+                    tag: 'column',
+                    width: 'auto',
+                    elements: [
+                      {
+                        tag: 'button',
+                        name: `switch_agent_${d.kind}`,
+                        text: {
+                          tag: 'plain_text',
+                          content:
+                            d.kind === DEFAULT_AGENT_KIND
+                              ? `切回 ${d.displayName}（默认）`
+                              : `切到 ${d.displayName}`,
+                        },
+                        type: d.kind === DEFAULT_AGENT_KIND ? 'primary' : 'default',
+                        behaviors: [{ type: 'callback', value: { cmd: 'config.agent', arg: d.kind } }],
+                      },
+                    ],
+                  })),
+                },
+              ]
+            : []),
+        ]),
         {
           tag: 'form',
           name: 'config_form',
           elements: [
             sectionBlock('blue-50', [
               { tag: 'markdown', content: '🧠 **模型与推理**' },
+              {
+                tag: 'markdown',
+                content:
+                  '**Agent（执行引擎）**\n' +
+                  `<font color="grey">切换后将自动重连生效，模型重置为跟随默认（默认 ${defaultAgentName}）</font>`,
+              },
+              {
+                tag: 'select_static',
+                name: 'agent_kind',
+                initial_option: opts.agentKind,
+                options: descriptors.map((d) => ({
+                  text: {
+                    tag: 'plain_text',
+                    content: d.kind === DEFAULT_AGENT_KIND ? `${d.displayName}(默认)` : d.displayName,
+                  },
+                  value: d.kind,
+                })),
+              },
               {
                 tag: 'markdown',
                 content:
@@ -557,7 +624,10 @@ export function configSavedCard(opts: ConfigFormOpts): object {
     config: { summary: { content: '偏好已保存' } },
     header: {
       title: { tag: 'plain_text', content: '偏好已保存' },
-      subtitle: { tag: 'plain_text', content: '下条消息开始生效' },
+      subtitle: {
+        tag: 'plain_text',
+        content: opts.agentKindChanged ? '已切换 Agent · 正在重连生效…' : '下条消息开始生效',
+      },
       template: 'green',
       icon: { tag: 'standard_icon', token: 'done_outlined' },
     },
@@ -567,6 +637,7 @@ export function configSavedCard(opts: ConfigFormOpts): object {
       vertical_spacing: '8px',
       elements: [
         kvBlock('🧠 **模型与推理**', [
+          ['Agent', agentDescriptor(opts.agentKind).displayName],
           ['运行模式', opts.mode === 'team' ? '团队版' : '个人版'],
           ['模型', modelLabel(opts.agentKind, opts.model)],
           [
@@ -607,6 +678,82 @@ export function configSavedCard(opts: ConfigFormOpts): object {
             ['管理员', summarize(opts.admins)],
           ],
         ),
+        ...(opts.agentKindChanged
+          ? [
+              {
+                tag: 'column_set',
+                flex_mode: 'flow',
+                horizontal_spacing: 'small',
+                columns: [
+                  {
+                    tag: 'column',
+                    width: 'auto',
+                    elements: [
+                      {
+                        tag: 'button',
+                        name: 'reopen_config_btn',
+                        text: { tag: 'plain_text', content: '打开 /config 调整模型' },
+                        behaviors: [{ type: 'callback', value: { cmd: 'config' } }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ]
+          : []),
+      ],
+    },
+  };
+}
+
+/** Confirmation card shown after clicking one of the quick-switch Agent buttons on `/config`. */
+export function configAgentSwitchedCard(opts: {
+  previousAgentKind: AgentKind;
+  agentKind: AgentKind;
+  modelReset: boolean;
+}): object {
+  const prevName = agentDescriptor(opts.previousAgentKind).displayName;
+  const nextName = agentDescriptor(opts.agentKind).displayName;
+  return {
+    schema: '2.0',
+    config: { summary: { content: `已切换 Agent 为 ${nextName}` } },
+    header: {
+      title: { tag: 'plain_text', content: 'Agent 已切换' },
+      subtitle: { tag: 'plain_text', content: '正在重连生效…' },
+      template: 'green',
+      icon: { tag: 'standard_icon', token: 'done_outlined' },
+    },
+    body: {
+      direction: 'vertical',
+      padding: '12px 12px 16px 12px',
+      vertical_spacing: '8px',
+      elements: [
+        {
+          tag: 'markdown',
+          content:
+            `Agent：**${prevName}** → **${nextName}**（\`${opts.agentKind}\`）\n` +
+            `模型：${opts.modelReset ? '已重置为 **跟随默认（不指定）**' : '**跟随默认（不指定）**'}\n\n` +
+            '_已写入当前 profile 配置并正在自动重连切换执行引擎，稍后发送新消息即生效。如需指定新 Agent 的模型，点下方按钮重新打开配置。_',
+        },
+        {
+          tag: 'column_set',
+          flex_mode: 'flow',
+          horizontal_spacing: 'small',
+          columns: [
+            {
+              tag: 'column',
+              width: 'auto',
+              elements: [
+                {
+                  tag: 'button',
+                  name: 'reopen_config_btn',
+                  text: { tag: 'plain_text', content: '打开 /config 调整模型' },
+                  behaviors: [{ type: 'callback', value: { cmd: 'config' } }],
+                },
+              ],
+            },
+          ],
+        },
       ],
     },
   };

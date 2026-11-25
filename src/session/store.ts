@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { DEFAULT_AGENT_KIND, isAgentKind, type AgentKind } from '../agent/registry';
 import { paths } from '../config/paths';
 import { log } from '../core/logger';
 import { writeFileAtomic } from '../platform/atomic-write';
@@ -9,6 +10,8 @@ export interface SessionEntry {
   sessionId?: string;
   /** Pinned cwd for the resumable session. Absent for the same reason. */
   cwd?: string;
+  /** Agent that owns `sessionId`. Legacy entries without it belong to {@link DEFAULT_AGENT_KIND}. */
+  agentId?: AgentKind;
   updatedAt: number;
   /** Per-scope idle-timeout override (minutes). 0 = explicitly off for this
    * scope, undefined = follow global default. Session resets preserve this
@@ -41,6 +44,7 @@ export class SessionStore {
         // the full pair; but a bare timeout override is fine on its own.
         const sessionId = typeof entry.sessionId === 'string' ? entry.sessionId : undefined;
         const cwd = typeof entry.cwd === 'string' ? entry.cwd : undefined;
+        const agentId = isAgentKind(entry.agentId) ? entry.agentId : undefined;
         const idleTimeoutMinutes =
           typeof entry.idleTimeoutMinutes === 'number' ? entry.idleTimeoutMinutes : undefined;
         const hasSession = sessionId !== undefined && cwd !== undefined;
@@ -48,6 +52,7 @@ export class SessionStore {
         this.data[chatId] = {
           ...(sessionId !== undefined ? { sessionId } : {}),
           ...(cwd !== undefined ? { cwd } : {}),
+          ...(agentId !== undefined ? { agentId } : {}),
           updatedAt: entry.updatedAt,
           ...(idleTimeoutMinutes !== undefined ? { idleTimeoutMinutes } : {}),
         };
@@ -59,14 +64,15 @@ export class SessionStore {
   }
 
   /**
-   * Return the session id for this chat if it was created in the given cwd.
-   * Sessions recorded in a different cwd are stale — claude can't resume
-   * them from a different working directory.
+   * Return the session id for this chat if it was created in the given cwd
+   * (and by the given agent when specified). Sessions recorded in a different
+   * cwd or by another agent cannot be resumed across boundaries.
    */
-  resumeFor(chatId: string, cwd: string): string | undefined {
+  resumeFor(chatId: string, cwd: string, agentId?: AgentKind): string | undefined {
     const entry = this.data[chatId];
     if (!entry) return undefined;
     if (entry.cwd !== cwd) return undefined;
+    if (agentId && (entry.agentId ?? DEFAULT_AGENT_KIND) !== agentId) return undefined;
     return entry.sessionId;
   }
 
@@ -74,13 +80,22 @@ export class SessionStore {
     return this.data[chatId];
   }
 
-  set(chatId: string, sessionId: string, cwd: string): void {
+  /** Raw entry only when it belongs to `agentId` (legacy entries without `agentId` belong to default agent). */
+  getForAgent(chatId: string, agentId: AgentKind): SessionEntry | undefined {
+    const entry = this.data[chatId];
+    if (!entry) return undefined;
+    if ((entry.agentId ?? DEFAULT_AGENT_KIND) !== agentId) return undefined;
+    return entry;
+  }
+
+  set(chatId: string, sessionId: string, cwd: string, agentId?: AgentKind): void {
     // Preserve idleTimeoutMinutes across run starts — it's a per-scope
     // preference, not per-run-instance state. /new (clear) wipes it.
     const prev = this.data[chatId];
     this.data[chatId] = {
       sessionId,
       cwd,
+      ...(agentId ? { agentId } : {}),
       updatedAt: Date.now(),
       ...(prev?.idleTimeoutMinutes !== undefined
         ? { idleTimeoutMinutes: prev.idleTimeoutMinutes }

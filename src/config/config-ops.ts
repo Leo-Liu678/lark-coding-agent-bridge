@@ -9,9 +9,35 @@ import {
 } from './profile-store';
 import { saveConfig } from './store';
 import { secretKeyForApp, type AppConfig, type AppPreferences } from './schema';
-import type { KnowledgeConfig, ProfileAccess, ProfileConfig, ProfileMode, SkillsConfig } from './profile-schema';
+import {
+  normalizeProfileConfig,
+  type AgentKind,
+  type KnowledgeConfig,
+  type ProfileAccess,
+  type ProfileConfig,
+  type ProfileMode,
+  type SkillsConfig,
+} from './profile-schema';
 import { applyLarkCliIdentityPolicy } from '../lark-cli/identity-policy';
 import { log, reportMetric } from '../core/logger';
+
+/**
+ * Derive a profile config switched to `agentKind`, seeding the default Codex
+ * section when moving onto Codex for the first time while preserving any
+ * existing Codex config so switching away and back is lossless.
+ */
+export function profileConfigWithAgentKind(profile: ProfileConfig, agentKind: AgentKind): ProfileConfig {
+  if (profile.agentKind === agentKind) return profile;
+  const codex =
+    agentKind === 'codex' && !profile.codex
+      ? { binaryPath: process.env.LARK_CHANNEL_CODEX_BIN ?? 'codex' }
+      : profile.codex;
+  return normalizeProfileConfig({
+    ...profile,
+    agentKind,
+    ...(codex ? { codex } : {}),
+  });
+}
 
 /**
  * The mutable per-profile runtime state these ops read and keep in sync. The
@@ -219,9 +245,11 @@ export async function savePreferencesConfig(
     meeting?: ProfileConfig['meeting'];
     /** Non-admin approvals on/off; the allowlists are never touched here. */
     approvalsEnabled?: boolean;
+    /** Target agent CLI kind when switching the profile's agent via `/config` or Web UI. */
+    agentKind?: AgentKind;
   } = {},
 ): Promise<void> {
-  const { meeting, approvalsEnabled } = extra;
+  const { meeting, approvalsEnabled, agentKind } = extra;
   const larkCli = {
     identityPreset: larkCliIdentity,
     localUserImport: {
@@ -234,6 +262,9 @@ export async function savePreferencesConfig(
     const root = await loadRootConfig(state.configPath);
     if (!root) {
       state.cfg.preferences = preferences;
+      if (agentKind) {
+        state.profileConfig = profileConfigWithAgentKind(state.profileConfig, agentKind);
+      }
       state.profileConfig.larkCli = larkCli;
       state.profileConfig.mode = mode;
       if (meeting) state.profileConfig.meeting = meeting;
@@ -244,20 +275,21 @@ export async function savePreferencesConfig(
 
     const profile = root.profiles[state.profile];
     if (!profile) throw new Error(`profile not found: ${state.profile}`);
+    const baseProfile = agentKind ? profileConfigWithAgentKind(profile, agentKind) : profile;
     const { requireMentionInGroup: _requireMention, access: _access, ...profilePreferences } = preferences;
     root.profiles[state.profile] = {
-      ...profile,
+      ...baseProfile,
       mode,
       preferences: {
-        ...profile.preferences,
+        ...baseProfile.preferences,
         ...profilePreferences,
       },
       access: {
-        ...profile.access,
+        ...baseProfile.access,
         requireMentionInGroup,
       },
       ...(meeting ? { meeting } : {}),
-      ...(approvalsEnabled !== undefined ? { approvals: { ...profile.approvals, enabled: approvalsEnabled } } : {}),
+      ...(approvalsEnabled !== undefined ? { approvals: { ...baseProfile.approvals, enabled: approvalsEnabled } } : {}),
       larkCli,
     };
     await saveRootConfig(root, state.configPath);

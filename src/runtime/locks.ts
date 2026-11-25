@@ -4,12 +4,15 @@ import * as lockfile from 'proper-lockfile';
 import { isAgentKind } from '../agent/registry';
 import type { AppPaths } from '../config/app-paths';
 import type { AgentKind } from '../config/profile-schema';
+import { writeFileAtomic } from '../platform/atomic-write';
 
 export type RuntimeLockKind = 'profile' | 'app';
 
 export interface AcquiredRuntimeLock {
   kind: RuntimeLockKind;
   target: string;
+  /** Rewrite the lock metadata's `agentKind` in place when a live profile switches agents. */
+  updateAgentKind(agentKind: AgentKind): Promise<void>;
   release(): Promise<void>;
 }
 
@@ -151,20 +154,26 @@ async function acquireRuntimeLock(
     throw new RuntimeLockConflictError(meta.kind, meta.target, await readRuntimeLockMeta(meta.target), err);
   }
 
-  const fullMeta: RuntimeLockMeta = {
+  let currentMeta: RuntimeLockMeta = {
     ...meta,
     pid: process.pid,
     startedAt: new Date().toISOString(),
   };
   const metaFile = runtimeLockMetaFile(meta.target);
-  await writeFile(metaFile, `${JSON.stringify(fullMeta, null, 2)}\n`, {
+  await writeFileAtomic(metaFile, `${JSON.stringify(currentMeta, null, 2)}\n`, {
     mode: 0o600,
   });
-  await chmod(metaFile, 0o600);
 
   return {
     kind: meta.kind,
     target: meta.target,
+    async updateAgentKind(agentKind: AgentKind) {
+      if (currentMeta.agentKind === agentKind) return;
+      currentMeta = { ...currentMeta, agentKind };
+      await writeFileAtomic(metaFile, `${JSON.stringify(currentMeta, null, 2)}\n`, {
+        mode: 0o600,
+      });
+    },
     async release() {
       await unlink(metaFile).catch(() => {});
       await release();

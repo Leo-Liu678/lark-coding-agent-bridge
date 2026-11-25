@@ -170,8 +170,8 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     resumeFrom = catalogEntry?.[descriptor.sessionHandle];
   }
   if (!resumeFrom && descriptor.scopeSessionStore) {
-    resumeFrom = input.sessions.resumeFor(input.scopeId, workspace.cwdRealpath);
-    const stale = input.sessions.getRaw(input.scopeId);
+    resumeFrom = input.sessions.resumeFor(input.scopeId, workspace.cwdRealpath, input.capability.agentId);
+    const stale = input.sessions.getForAgent(input.scopeId, input.capability.agentId);
     if (!resumeFrom && stale?.cwd && stale.cwd !== workspace.cwdRealpath) {
       input.sessions.clear(input.scopeId);
     }
@@ -288,7 +288,9 @@ export function recordRunSessionEvent(input: RecordRunSessionEventInput): void {
   const handle = input.event[descriptor.sessionHandle];
   if (!handle) return;
   const cwdRealpath = input.event.cwd ?? input.policy.cwdRealpath;
-  if (descriptor.scopeSessionStore) input.sessions.set(input.scopeId, handle, cwdRealpath);
+  if (descriptor.scopeSessionStore) {
+    input.sessions.set(input.scopeId, handle, cwdRealpath, input.capability.agentId);
+  }
   input.sessionCatalog?.upsertActive({
     scopeId: input.scopeId,
     agentId: input.capability.agentId,

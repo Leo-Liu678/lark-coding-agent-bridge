@@ -19,6 +19,8 @@ import { resolveAppPaths } from '../config/app-paths';
 import { loadRootConfig, runtimeProfileConfig } from '../config/profile-store';
 import {
   applyProfileLarkCliIdentity,
+  profileAppPaths,
+  profileConfigWithAgentKind,
   saveAccessConfig,
   savePreferencesConfig,
   type MutableProfileState,
@@ -42,13 +44,16 @@ import {
 } from '../config/schema';
 import {
   effectiveLarkCliIdentity,
+  type AgentKind,
   type MeetingConfig,
   type LarkCliIdentityPreset,
   type ProfileAccess,
   type ProfileMode,
 } from '../config/profile-schema';
 import { DEFAULT_MODEL, normalizeModelSelection, supportedEfforts, supportedModels } from '../agent/models';
-import { agentDescriptor } from '../agent/registry';
+import { formatAgentPreflightDiagnostic } from '../agent/preflight';
+import { agentDescriptor, DEFAULT_AGENT_KIND, isAgentKind, listAgentDescriptors } from '../agent/registry';
+import { checkRuntimeAgentAvailability, createRuntimeAgent } from '../runtime/agent-runtime';
 import { log } from '../core/logger';
 import { HttpError } from './http';
 import type { UiRuntime } from './types';
@@ -56,10 +61,21 @@ import type { UiRuntime } from './types';
 /** HTTP-shaped error the server turns into a JSON error response. */
 export class ApiError extends HttpError {}
 
+/** Per-agent catalog metadata so the SPA can switch agents and update model/effort pickers live. */
+export interface AgentConfigOption {
+  kind: AgentKind;
+  displayName: string;
+  isDefault: boolean;
+  models: { value: string; label: string }[];
+  effortOptions: { value: string; label: string }[];
+  effortHint: string;
+}
+
 /** The settings payload the SPA reads and writes. */
 export interface ConfigView {
   profile: string;
-  agentKind: string;
+  agentKind: AgentKind;
+  agents: AgentConfigOption[];
   mode: ProfileMode;
   model: string;
   models: { value: string; label: string }[];
@@ -98,9 +114,21 @@ export interface ConfigView {
 export function buildConfigView(state: MutableProfileState, live = false): ConfigView {
   const agentKind = state.profileConfig.agentKind;
   const ms = getRunIdleTimeoutMs(state.cfg);
+  const agents: AgentConfigOption[] = listAgentDescriptors().map((d) => ({
+    kind: d.kind,
+    displayName: d.displayName,
+    isDefault: d.kind === DEFAULT_AGENT_KIND,
+    models: supportedModels(d.kind, d.kind === agentKind ? state.cfg.preferences?.model : undefined),
+    effortOptions: supportedEfforts(d.kind).map((level) => ({
+      value: level,
+      label: EFFORT_LEVEL_LABELS[level],
+    })),
+    effortHint: d.effortDefaultHint,
+  }));
   return {
     profile: state.profile,
     agentKind,
+    agents,
     mode: state.profileConfig.mode,
     model: normalizeModelSelection(agentKind, state.cfg.preferences?.model),
     models: supportedModels(agentKind, state.cfg.preferences?.model),
@@ -215,6 +243,8 @@ function parseMeetingBody(body: unknown, current: MeetingConfig): MeetingConfig 
 }
 
 interface ParsedConfig {
+  agentKind: AgentKind;
+  agentKindChanged: boolean;
   mode: ProfileMode;
   meeting: MeetingConfig;
   larkCliIdentity: LarkCliIdentityPreset;
@@ -232,7 +262,9 @@ interface ParsedConfig {
  */
 function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfig {
   const fv = asRecord(body);
-  const agentKind = state.profileConfig.agentKind;
+  const previousAgentKind = state.profileConfig.agentKind;
+  const agentKind: AgentKind = isAgentKind(fv.agentKind) ? fv.agentKind : previousAgentKind;
+  const agentKindChanged = agentKind !== previousAgentKind;
 
   const mode: ProfileMode =
     fv.mode === 'team' || fv.mode === 'personal' ? fv.mode : state.profileConfig.mode;
@@ -241,26 +273,38 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
       ? fv.larkCliIdentity
       : state.profileConfig.larkCli.identityPreset;
 
-  const rawModel = typeof fv.model === 'string' ? fv.model : '';
-  const modelValid =
-    rawModel !== '' &&
-    // Passing the submitted value as `current` also accepts a well-formed pinned
-    // Claude id (e.g. `claude-opus-5-5`) that the alias picker no longer lists.
-    supportedModels(agentKind, rawModel).some((m) => m.value === rawModel);
-  const modelSelection = modelValid
-    ? rawModel
-    : normalizeModelSelection(agentKind, state.cfg.preferences?.model);
+  const rawModel = typeof fv.model === 'string' ? fv.model.trim() : '';
+  const modelSelection = agentKindChanged
+    ? rawModel !== '' && supportedModels(agentKind).some((m) => m.value === rawModel)
+      ? rawModel
+      : DEFAULT_MODEL
+    : rawModel !== '' &&
+        // Passing the submitted value as `current` also accepts a well-formed pinned
+        // Claude id (e.g. `claude-opus-5-5`) that the alias picker no longer lists.
+        supportedModels(agentKind, rawModel).some((m) => m.value === rawModel)
+      ? rawModel
+      : normalizeModelSelection(agentKind, state.cfg.preferences?.model);
   const model = modelSelection === DEFAULT_MODEL ? undefined : modelSelection;
 
   // '' (or omitted) means "follow default"; a value outside this agent's
-  // own levels keeps the current preference rather than silently discarding it.
+  // own levels drops to default when switching agents, otherwise keeps the
+  // current preference rather than silently discarding it.
   const rawEffort = typeof fv.effort === 'string' ? fv.effort.trim() : '';
   const effort: EffortLevel | undefined =
-    rawEffort === ''
-      ? undefined
-      : supportedEfforts(agentKind).includes(rawEffort as EffortLevel)
-        ? (rawEffort as EffortLevel)
-        : getEffort(state.cfg);
+    fv.effort === undefined
+      ? (() => {
+          const currentEffort = getEffort(state.cfg);
+          return currentEffort && supportedEfforts(agentKind).includes(currentEffort)
+            ? currentEffort
+            : undefined;
+        })()
+      : rawEffort === ''
+        ? undefined
+        : supportedEfforts(agentKind).includes(rawEffort as EffortLevel)
+          ? (rawEffort as EffortLevel)
+          : agentKindChanged
+            ? undefined
+            : getEffort(state.cfg);
 
   const messageReply: MessageReplyMode =
     fv.messageReply === 'markdown' || fv.messageReply === 'text' || fv.messageReply === 'card'
@@ -304,6 +348,8 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
   const previousEffectiveIdentity = effectiveLarkCliIdentity(state.profileConfig);
 
   return {
+    agentKind,
+    agentKindChanged,
     mode,
     meeting,
     larkCliIdentity,
@@ -331,13 +377,25 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
 
 /**
  * Apply a settings change to the profile whose process hosts the UI — live,
- * in-memory, no restart. Runs the lark-cli identity policy (with rollback) like
- * the chat form. Use {@link applyConfigToDisk} for other profiles.
+ * in-memory, no restart (except when switching `agentKind`, which reconnects
+ * in-process to swap the underlying adapter). Runs the lark-cli identity policy
+ * (with rollback) like the chat form. Use {@link applyConfigToDisk} for other profiles.
  */
 export async function applyConfig(rt: UiRuntime, body: unknown): Promise<ConfigView> {
   const p = parseConfigBody(rt, body);
   let identityApplied = false;
   try {
+    if (p.agentKindChanged) {
+      const candidateProfile = profileConfigWithAgentKind(rt.profileConfig, p.agentKind);
+      const candidateAgent = createRuntimeAgent(candidateProfile, {
+        ...profileAppPaths(rt),
+        configPath: rt.configPath,
+      });
+      const availability = await checkRuntimeAgentAvailability(candidateAgent);
+      if (!availability.ok) {
+        throw new ApiError(400, formatAgentPreflightDiagnostic(availability.diagnostic));
+      }
+    }
     if (p.identityChanged) {
       const ok = await applyProfileLarkCliIdentity(rt, p.nextEffectiveIdentity);
       if (!ok) throw new ApiError(500, 'lark-cli 身份策略未生效');
@@ -349,8 +407,11 @@ export async function applyConfig(rt: UiRuntime, body: unknown): Promise<ConfigV
       p.requireMentionInGroup,
       p.larkCliIdentity,
       p.mode,
-      { meeting: p.meeting },
+      { meeting: p.meeting, ...(p.agentKindChanged ? { agentKind: p.agentKind } : {}) },
     );
+    if (p.agentKindChanged) {
+      await rt.restart();
+    }
   } catch (err) {
     if (identityApplied) {
       await applyProfileLarkCliIdentity(rt, p.previousEffectiveIdentity).catch(() =>
@@ -360,7 +421,12 @@ export async function applyConfig(rt: UiRuntime, body: unknown): Promise<ConfigV
     if (err instanceof ApiError) throw err;
     throw new ApiError(500, `保存失败：${err instanceof Error ? err.message : String(err)}`);
   }
-  log.info('ui', 'config-saved', { profile: rt.profile, mode: p.mode, live: true });
+  log.info('ui', 'config-saved', {
+    profile: rt.profile,
+    agentKind: p.agentKind,
+    mode: p.mode,
+    live: true,
+  });
   return buildConfigView(rt, true);
 }
 
@@ -383,12 +449,17 @@ export async function applyConfigToDisk(
       p.requireMentionInGroup,
       p.larkCliIdentity,
       p.mode,
-      { meeting: p.meeting },
+      { meeting: p.meeting, ...(p.agentKindChanged ? { agentKind: p.agentKind } : {}) },
     );
   } catch (err) {
     throw new ApiError(500, `保存失败：${err instanceof Error ? err.message : String(err)}`);
   }
-  log.info('ui', 'config-saved', { profile: state.profile, mode: p.mode, live: false });
+  log.info('ui', 'config-saved', {
+    profile: state.profile,
+    agentKind: p.agentKind,
+    mode: p.mode,
+    live: false,
+  });
   return buildConfigView(state, false);
 }
 

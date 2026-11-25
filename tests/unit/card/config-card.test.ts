@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { configFormCard, configSavedCard, type ConfigFormOpts } from '../../../src/card/config-card';
+import {
+  configAgentSwitchedCard,
+  configFormCard,
+  configSavedCard,
+  type ConfigFormOpts,
+} from '../../../src/card/config-card';
 
 const base: ConfigFormOpts = {
   agentKind: 'claude',
@@ -265,5 +270,43 @@ describe('config 记忆整合 switch', () => {
     expect(findNamedSelect(configFormCard({ ...base, dreamAuto: true }), 'dream_auto')?.initial_option).toBe('on');
     expect(JSON.stringify(configSavedCard({ ...base, dream: true, dreamAuto: true }))).toContain('自动整理');
     expect(JSON.stringify(configSavedCard({ ...base, dream: false, dreamAuto: true }))).toContain('不生效');
+  });
+});
+
+describe('configFormCard one-click agent switcher', () => {
+  it('offers agent_kind select with claude marked as default and quick-switch buttons for other agents', () => {
+    const card = configFormCard(base);
+    const picker = findNamedSelect(card, 'agent_kind');
+    expect(picker?.initial_option).toBe('claude');
+    expect(picker?.options?.map((o) => o.value)).toEqual(['claude', 'codex', 'agy']);
+    const json = JSON.stringify(card);
+    expect(json).toContain('Claude Code(默认)');
+    expect(json).toContain('"name":"switch_agent_agy"');
+    expect(json).toContain('"cmd":"config.agent"');
+    expect(json).not.toContain('"name":"switch_agent_claude"');
+  });
+
+  it('highlights returning to Claude Code (default) when currently on agy and respects availableAgents', () => {
+    const card = configFormCard({ ...base, agentKind: 'agy', availableAgents: ['claude', 'agy'] });
+    const json = JSON.stringify(card);
+    expect(json).toContain('切回 Claude Code（默认）');
+    expect(json).toContain('"name":"switch_agent_claude"');
+    expect(json).not.toContain('"name":"switch_agent_codex"');
+    expect(json).not.toContain('"name":"switch_agent_agy"');
+  });
+
+  it('renders reconnect subtitle and reopen button when saved card reflects an agent switch', () => {
+    const saved = JSON.stringify(configSavedCard({ ...base, agentKind: 'agy', agentKindChanged: true }));
+    expect(saved).toContain('Antigravity CLI');
+    expect(saved).toContain('正在重连生效');
+    expect(saved).toContain('reopen_config_btn');
+
+    const switched = JSON.stringify(
+      configAgentSwitchedCard({ previousAgentKind: 'claude', agentKind: 'agy', modelReset: true }),
+    );
+    expect(switched).toContain('Claude Code');
+    expect(switched).toContain('Antigravity CLI');
+    expect(switched).toContain('已重置');
+    expect(switched).toContain('reopen_config_btn');
   });
 });

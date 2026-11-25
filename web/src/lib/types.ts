@@ -40,9 +40,19 @@ export interface ModelOption {
   label: string;
 }
 
+export interface AgentConfigOption {
+  kind: AgentKind;
+  displayName: string;
+  isDefault: boolean;
+  models: ModelOption[];
+  effortOptions: ModelOption[];
+  effortHint: string;
+}
+
 export interface ConfigView {
   profile: string;
   agentKind: AgentKind;
+  agents?: AgentConfigOption[];
   mode: ProfileMode;
   model: string;
   models: ModelOption[];

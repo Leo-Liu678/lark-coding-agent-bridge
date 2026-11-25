@@ -14,6 +14,7 @@ import {
 import { register } from '../../../src/runtime/registry';
 import { startUiServer } from '../../../src/ui/server';
 import type { UiServerHandle, UiSupervisor } from '../../../src/ui/types';
+import { writeVersionExecutable } from '../../helpers/fake-executable';
 
 const app = { id: 'cli_test', secret: '${APP_SECRET}', tenant: 'feishu' as const };
 
@@ -362,5 +363,61 @@ describe('ui server (supervisor-backed)', () => {
 
     const missing = await post('/api/runs/stop', handle.token, { profile: 'claude' });
     expect(missing.status).toBe(400);
+  });
+
+  it('exposes agent catalogs on GET /api/config and switches agentKind for offline and live profiles', async () => {
+    const initial = await json(await get('/api/config?profile=claude', handle.token));
+    expect(initial.agentKind).toBe('claude');
+    expect(initial.agents.map((a: { kind: string }) => a.kind)).toEqual(['claude', 'codex', 'agy']);
+    expect(initial.agents.find((a: { kind: string }) => a.kind === 'claude')?.isDefault).toBe(true);
+
+    // Offline profile switches to agy + agy model on disk without preflighting.
+    const offlineSwitched = await json(
+      await post('/api/config?profile=work', handle.token, {
+        agentKind: 'agy',
+        model: 'gemini-4-neon-high',
+      }),
+    );
+    expect(offlineSwitched.agentKind).toBe('agy');
+    expect(offlineSwitched.model).toBe('gemini-4-neon-high');
+    expect((await loadRootConfig(configPath))!.profiles.work!.agentKind).toBe('agy');
+
+    // Switching offline profile back to claude drops stale agy model automatically.
+    const offlineBack = await json(
+      await post('/api/config?profile=work', handle.token, {
+        agentKind: 'claude',
+        model: 'gemini-4-neon-high',
+      }),
+    );
+    expect(offlineBack.agentKind).toBe('claude');
+    expect(offlineBack.model).toBe('default');
+
+    // Live profile validates target agent availability before saving & restarting.
+    const prevAgyBin = process.env.LARK_CHANNEL_AGY_BIN;
+    try {
+      process.env.LARK_CHANNEL_AGY_BIN = join(rootDir, 'does-not-exist-agy');
+      const rejected = await post('/api/config?profile=claude', handle.token, { agentKind: 'agy' });
+      expect(rejected.status).toBe(400);
+      expect((await loadRootConfig(configPath))!.profiles.claude!.agentKind).toBe('claude');
+
+      const fakeAgy = await writeVersionExecutable(join(rootDir, 'bin'), 'agy', '1.5.17');
+      process.env.LARK_CHANNEL_AGY_BIN = fakeAgy;
+      const restartSpy = vi.fn(async () => {});
+      online.get('claude').restart = restartSpy;
+
+      const liveSwitched = await json(
+        await post('/api/config?profile=claude', handle.token, {
+          agentKind: 'agy',
+          model: 'gemini-4-neon-high',
+        }),
+      );
+      expect(liveSwitched.agentKind).toBe('agy');
+      expect(liveSwitched.model).toBe('gemini-4-neon-high');
+      expect(restartSpy).toHaveBeenCalledTimes(1);
+      expect((await loadRootConfig(configPath))!.profiles.claude!.agentKind).toBe('agy');
+    } finally {
+      if (prevAgyBin === undefined) delete process.env.LARK_CHANNEL_AGY_BIN;
+      else process.env.LARK_CHANNEL_AGY_BIN = prevAgyBin;
+    }
   });
 });

@@ -30,6 +30,10 @@ const identityPolicyMocks = vi.hoisted(() => ({
   applyLarkCliIdentityPolicy: vi.fn(async () => true),
 }));
 
+const agentAvailabilityMocks = vi.hoisted(() => ({
+  checkRuntimeAgentAvailability: vi.fn(async () => ({ ok: true as const, version: '1.0.0' })),
+}));
+
 vi.mock('../../../src/lark-cli/identity-policy', async () => {
   const actual = await vi.importActual<typeof import('../../../src/lark-cli/identity-policy')>(
     '../../../src/lark-cli/identity-policy',
@@ -40,11 +44,23 @@ vi.mock('../../../src/lark-cli/identity-policy', async () => {
   };
 });
 
+vi.mock('../../../src/runtime/agent-runtime', async () => {
+  const actual = await vi.importActual<typeof import('../../../src/runtime/agent-runtime')>(
+    '../../../src/runtime/agent-runtime',
+  );
+  return {
+    ...actual,
+    checkRuntimeAgentAvailability: agentAvailabilityMocks.checkRuntimeAgentAvailability,
+  };
+});
+
 const roots: string[] = [];
 
 beforeEach(() => {
   identityPolicyMocks.applyLarkCliIdentityPolicy.mockReset();
   identityPolicyMocks.applyLarkCliIdentityPolicy.mockResolvedValue(true);
+  agentAvailabilityMocks.checkRuntimeAgentAvailability.mockReset();
+  agentAvailabilityMocks.checkRuntimeAgentAvailability.mockResolvedValue({ ok: true, version: '1.0.0' });
 });
 
 afterEach(async () => {
@@ -283,11 +299,131 @@ describe('profile-aware account and config commands', () => {
       listSecretIds(codexPaths),
     ).resolves.not.toContain(secretKeyForApp('cli_new'));
   });
+
+  it('switches agentKind with one click (/config agent agy), resets cross-agent model, and triggers reconnect', async () => {
+    vi.useFakeTimers();
+    const h = await createHarness({
+      preferences: {
+        model: 'opus[1m]',
+        effort: 'high',
+      },
+    });
+
+    await h.command('/config agent agy');
+    const root = await waitForRoot(h.rootDir, (candidate) => candidate.profiles.claude?.agentKind === 'agy');
+    await vi.advanceTimersByTimeAsync(1100);
+    await vi.waitFor(() => {
+      expect(h.channel.sent.length).toBeGreaterThan(0);
+    });
+    await vi.advanceTimersByTimeAsync(1600);
+
+    expect(root.profiles.claude?.agentKind).toBe('agy');
+    expect(root.profiles.claude?.preferences.model).toBeUndefined();
+    expect(root.profiles.claude?.preferences.effort).toBe('high');
+    expect(h.controls.profileConfig.agentKind).toBe('agy');
+    expect(h.controls.restart).toHaveBeenCalledTimes(1);
+    const card = JSON.stringify(h.channel.sent.at(-1)?.content);
+    expect(card).toContain('Agent 已切换');
+    expect(card).toContain('Antigravity CLI');
+  });
+
+  it('switches agentKind back to claude via text command without fromCardAction', async () => {
+    vi.useFakeTimers();
+    const h = await createHarness({
+      agentKind: 'agy',
+      preferences: { model: 'gemini-4-neon-high' },
+      fromCardAction: false,
+    });
+
+    await h.command('/config agent claude');
+    const root = await waitForRoot(h.rootDir, (candidate) => candidate.profiles.claude?.agentKind === 'claude');
+    await vi.advanceTimersByTimeAsync(1600);
+
+    expect(root.profiles.claude?.agentKind).toBe('claude');
+    expect(root.profiles.claude?.preferences.model).toBeUndefined();
+    expect(h.controls.restart).toHaveBeenCalledTimes(1);
+    const replyText = JSON.stringify(h.channel.sent.at(-1)?.content);
+    expect(replyText).toContain('Claude Code');
+  });
+
+  it('resets stale model and seeds codex config when switching agentKind via /config submit', async () => {
+    vi.useFakeTimers();
+    const h = await createHarness({
+      preferences: { model: 'opus', effort: 'high' },
+    });
+
+    // Simulate submitting the form after picking agy while the form's model select still carried claude's `opus`.
+    await h.command('/config submit', {
+      agent_kind: 'agy',
+      model: 'opus',
+      effort: 'high',
+      message_reply: 'card',
+    });
+    const agyRoot = await waitForRoot(h.rootDir, (candidate) => candidate.profiles.claude?.agentKind === 'agy');
+    await vi.advanceTimersByTimeAsync(1100);
+    await vi.waitFor(() => {
+      expect(h.channel.sent.length).toBeGreaterThan(0);
+    });
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(agyRoot.profiles.claude?.preferences.model).toBeUndefined();
+    expect(agyRoot.profiles.claude?.preferences.effort).toBe('high');
+    expect(h.controls.restart).toHaveBeenCalledTimes(1);
+
+    // Switching to codex from a profile without a codex section auto-seeds codex.binaryPath.
+    const sentBefore = h.channel.sent.length;
+    await h.command('/config submit', {
+      agent_kind: 'codex',
+      model: 'gemini-4-neon-high',
+      effort: 'high',
+      message_reply: 'card',
+    });
+    const codexRoot = await waitForRoot(h.rootDir, (candidate) => candidate.profiles.claude?.agentKind === 'codex');
+    await vi.advanceTimersByTimeAsync(1100);
+    await vi.waitFor(() => {
+      expect(h.channel.sent.length).toBeGreaterThan(sentBefore);
+    });
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(codexRoot.profiles.claude?.codex?.binaryPath).toBeTruthy();
+    expect(codexRoot.profiles.claude?.preferences.model).toBeUndefined();
+    expect(h.controls.restart).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses switching agentKind when the target agent preflight fails', async () => {
+    vi.useFakeTimers();
+    agentAvailabilityMocks.checkRuntimeAgentAvailability.mockResolvedValueOnce({
+      ok: false,
+      diagnostic: {
+        code: 'agent-binary-not-found',
+        agentId: 'agy',
+        agentName: 'Antigravity CLI',
+        command: 'agy',
+      },
+      error: new Error('missing agy') as never,
+    } as never);
+    const h = await createHarness({
+      preferences: { model: 'opus[1m]' },
+    });
+
+    await h.command('/config agent agy');
+    await vi.advanceTimersByTimeAsync(1600);
+    await vi.waitFor(() => {
+      expect(h.channel.sent.length).toBeGreaterThan(0);
+    });
+
+    const root = await readRoot(h.rootDir);
+    expect(root.profiles.claude?.agentKind).toBe('claude');
+    expect(root.profiles.claude?.preferences.model).toBe('opus[1m]');
+    expect(h.controls.restart).not.toHaveBeenCalled();
+    const card = JSON.stringify(h.channel.sent.at(-1)?.content);
+    expect(card).toContain('未找到本地 Antigravity CLI');
+  });
 });
 
 async function createHarness(options: {
+  agentKind?: 'claude' | 'codex' | 'agy';
   preferences?: RootConfig['profiles'][string]['preferences'];
   approvals?: RootConfig['profiles'][string]['approvals'];
+  fromCardAction?: boolean;
 } = {}): Promise<{
   rootDir: string;
   channel: ReturnType<typeof createFakeChannel>;
@@ -298,7 +434,13 @@ async function createHarness(options: {
   roots.push(rootDir);
   const workspace = join(rootDir, 'workspace');
   await mkdir(workspace, { recursive: true });
-  const root = await writeRoot(rootDir, workspace, options.preferences, options.approvals);
+  const root = await writeRoot(
+    rootDir,
+    workspace,
+    options.preferences,
+    options.approvals,
+    options.agentKind ?? 'claude',
+  );
   const profileConfig = root.profiles.claude!;
   const appPaths = resolveAppPaths({ rootDir, profile: 'claude' });
   const channel = createFakeChannel();
@@ -333,7 +475,7 @@ async function createHarness(options: {
         activeRuns: new ActiveRuns(),
         controls,
         formValue,
-        fromCardAction: true,
+        fromCardAction: options.fromCardAction ?? true,
       }),
   };
 }
@@ -343,6 +485,7 @@ async function writeRoot(
   workspace: string,
   preferences: RootConfig['profiles'][string]['preferences'] = {},
   approvals?: RootConfig['profiles'][string]['approvals'],
+  agentKind: 'claude' | 'codex' | 'agy' = 'claude',
 ): Promise<RootConfig> {
   const root: RootConfig = {
     schemaVersion: 2,
@@ -350,11 +493,12 @@ async function writeRoot(
     preferences: {},
     profiles: {
       claude: createDefaultProfileConfig({
-        agentKind: 'claude',
+        agentKind,
         accounts: {
           app: { id: 'cli_old', secret: '${APP_SECRET}', tenant: 'feishu' },
         },
         access: { admins: ['ou-admin'] },
+        ...(agentKind === 'codex' ? { codex: { binaryPath: 'codex' } } : {}),
       }),
       'codex-dev': createDefaultProfileConfig({
         agentKind: 'codex',

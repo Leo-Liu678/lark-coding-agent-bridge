@@ -53,7 +53,7 @@ export class ClaudeAdapter implements AgentAdapter {
   private readonly probeQuota: boolean;
 
   constructor(opts: ClaudeAdapterOptions = {}) {
-    this.binary = opts.binary ?? 'claude';
+    this.binary = opts.binary ?? process.env.LARK_CHANNEL_CLAUDE_BIN ?? 'claude';
     this.larkChannel = opts.larkChannel;
     this.accounts = opts.accounts;
     this.probeQuota = opts.probeQuota ?? true;

@@ -12,7 +12,6 @@ import { SessionCatalog } from '../session/catalog';
 import { WorkspaceStore } from '../workspace/store';
 import { preFlightChecks } from '../cli/preflight';
 import {
-  assertReconnectAgentKindUnchanged,
   checkRuntimeAgentAvailability,
   createRuntimeAgent,
   releaseRuntimeLocks,
@@ -79,6 +78,7 @@ class ManagedProfile {
     private workspaces: WorkspaceStore,
     private startChannelFn: StartChannelFn,
     private onExitCommand: (profile: string) => void,
+    private runPreflight = true,
   ) {}
 
   get appId(): string {
@@ -195,7 +195,7 @@ class ManagedProfile {
     return currentControls;
   }
 
-  /** Connect-before-disconnect reconnect for this profile (e.g. after /account). */
+  /** Connect-before-disconnect reconnect for this profile (e.g. after /account or /config agent switch). */
   private async restart(): Promise<void> {
     if (this.restarting) return;
     this.restarting = true;
@@ -208,20 +208,23 @@ class ManagedProfile {
       });
       const next = nextRuntime.cfg;
       if (!isComplete(next)) throw new Error('config incomplete after change');
-      assertReconnectAgentKindUnchanged(this.profileConfig.agentKind, nextRuntime.profileConfig.agentKind);
+      const nextAgentKind = nextRuntime.profileConfig.agentKind;
+      const agentChanged = nextAgentKind !== this.profileConfig.agentKind;
       const nextAgent = createRuntimeAgent(nextRuntime.profileConfig, {
         ...nextRuntime.appPaths,
         configPath: nextRuntime.configPath,
       });
-      const availability = await checkRuntimeAgentAvailability(nextAgent);
-      if (!availability.ok) throw availability.error;
+      if (this.runPreflight) {
+        const availability = await checkRuntimeAgentAvailability(nextAgent);
+        if (!availability.ok) throw availability.error;
+      }
 
       const appChanged = next.accounts.app.id !== this.cfg.accounts.app.id;
       if (appChanged) {
         nextAppLock = await acquireAppRuntimeLock(
           nextRuntime.appPaths,
           next.accounts.app.id,
-          nextRuntime.profileConfig.agentKind,
+          nextAgentKind,
         );
       }
       const nextControls = this.makeControls(nextRuntime.appPaths, next, nextRuntime.profileConfig);
@@ -240,11 +243,20 @@ class ManagedProfile {
         log.warn('supervisor', 'old-disconnect-failed', { profile: this.profile, err: String(err) });
       }
       this.bridge = nextBridge;
+      if (agentChanged) {
+        // Keep lock metadata aligned with the registry entry before updating processes.json
+        // so lockMatchesEntry never treats this live process as stale.
+        const locksToUpdate = nextAppLock
+          ? this.locks.filter((l) => l.kind !== 'app')
+          : this.locks;
+        await Promise.all(locksToUpdate.map((l) => l.updateAgentKind(nextAgentKind)));
+      }
       await updateEntry(
         this.entry.id,
         {
           appId: next.accounts.app.id,
           tenant: next.accounts.app.tenant,
+          agentKind: nextAgentKind,
           configPath: this.configPath,
           botName: nextBridge.channel.botIdentity?.name,
         },
@@ -260,6 +272,12 @@ class ManagedProfile {
       this.profileConfig = nextRuntime.profileConfig;
       this.agent = nextAgent;
       this.controls = nextControls;
+      if (agentChanged) {
+        log.info('supervisor', 'profile-agent-switched', {
+          profile: this.profile,
+          agentKind: nextAgentKind,
+        });
+      }
     } finally {
       if (nextAppLock) await nextAppLock.release().catch(() => undefined);
       this.restarting = false;
@@ -356,6 +374,7 @@ export class Supervisor {
       workspaces,
       this.startChannelFn,
       (p) => void this.stopProfile(p).catch(() => undefined),
+      this.opts.runPreflight !== false,
     );
     await managed.bringUp(new Date().toISOString());
     this.managed.set(appPaths.profile, managed);
