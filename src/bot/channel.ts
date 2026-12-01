@@ -116,7 +116,7 @@ import {
   resumeAtFor,
   type PendingResume,
 } from './auto-resume';
-import { KickoffInbox, kickoffScope, type Kickoff } from './kickoff-inbox';
+import { KickoffInbox, kickoffMessage, kickoffScope } from './kickoff-inbox';
 import { CardPatchHealth, instrumentCardPatches, larkErrorCode } from './card-patch-health';
 import { processAgentStream } from './agent-stream';
 import { createRunsMonitor } from './runs-monitor';
@@ -3104,25 +3104,6 @@ function autoResumeMessage(resume: PendingResume): NormalizedMessage {
 }
 
 const AUTO_RESUME_CONTENT_TYPE = 'auto_resume';
-
-/** The message a kickoff stands in for: its sender writing the prompt there. */
-function kickoffMessage(kickoff: Kickoff): NormalizedMessage {
-  return {
-    messageId: kickoff.originMessageId,
-    chatId: kickoff.chatId,
-    chatType: kickoff.chatType,
-    ...(kickoff.threadId ? { threadId: kickoff.threadId } : {}),
-    senderId: kickoff.senderId,
-    ...(kickoff.senderName ? { senderName: kickoff.senderName } : {}),
-    content: kickoff.prompt,
-    rawContentType: 'text',
-    resources: [],
-    mentions: [],
-    mentionAll: false,
-    mentionedBot: true,
-    createTime: Date.now(),
-  } as NormalizedMessage;
-}
 
 /** The paused card, with a line saying the task went on in a new card. */
 function withResumedNote(card: object, at: number, locale: Locale | undefined): object {

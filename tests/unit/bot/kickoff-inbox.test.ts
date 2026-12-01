@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   KickoffInbox,
   MAX_KICKOFF_PROMPT,
+  kickoffMessage,
   kickoffScope,
   parseKickoff,
   type Kickoff,
@@ -44,6 +45,12 @@ describe('parseKickoff', () => {
     expect(parseKickoff(JSON.stringify({ ...noThread, chatType: 'topic' }))).toEqual({ ...noThread, chatType: 'group' });
   });
 
+  it('keeps whether the sender is a person or a bot, and drops anything else', () => {
+    expect(parseKickoff(JSON.stringify({ ...topic, senderType: 'user' }))?.senderType).toBe('user');
+    expect(parseKickoff(JSON.stringify({ ...topic, senderType: 'bot' }))?.senderType).toBe('bot');
+    expect(parseKickoff(JSON.stringify({ ...topic, senderType: 'app' }))).toEqual(topic);
+  });
+
   it.each([
     ['not JSON', '{'],
     ['an array', '[]'],
@@ -62,6 +69,34 @@ describe('kickoffScope', () => {
   it('is the topic scope inside a thread and the chat otherwise', () => {
     expect(kickoffScope(topic as Kickoff)).toBe('oc_chat:omt_topic');
     expect(kickoffScope({ ...(topic as Kickoff), threadId: undefined })).toBe('oc_chat');
+  });
+});
+
+describe('kickoffMessage', () => {
+  it('stands in for the sender writing the prompt under the opened topic', () => {
+    expect(kickoffMessage(topic as Kickoff, 42)).toMatchObject({
+      messageId: 'om_opened',
+      chatId: 'oc_chat',
+      chatType: 'p2p',
+      threadId: 'omt_topic',
+      senderId: 'ou_owner',
+      content: '按首帖简报开始执行',
+      mentionedBot: true,
+      createTime: 42,
+    });
+  });
+
+  it('tells a person from a bot the way a real event does, so a long run can @ the person who started it', () => {
+    expect(kickoffMessage({ ...(topic as Kickoff), senderType: 'user' }).raw).toEqual({
+      sender: { sender_type: 'user', sender_id: { open_id: 'ou_owner' } },
+    });
+    expect(kickoffMessage({ ...(topic as Kickoff), senderType: 'bot' }).raw).toEqual({
+      sender: { sender_type: 'app', sender_id: { open_id: 'ou_owner' } },
+    });
+  });
+
+  it('claims nothing about a sender of unknown kind', () => {
+    expect(kickoffMessage(topic as Kickoff).raw).toBeUndefined();
   });
 });
 

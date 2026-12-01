@@ -1,5 +1,6 @@
 import { readdir, readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { NormalizedMessage } from '@larksuite/channel';
 import { log } from '../core/logger';
 
 /**
@@ -11,7 +12,7 @@ import { log } from '../core/logger';
  *
  * ```json
  * { "chatId": "oc_…", "chatType": "p2p", "threadId": "omt_…",
- *   "senderId": "ou_…", "originMessageId": "om_…", "prompt": "…" }
+ *   "senderId": "ou_…", "senderType": "user", "originMessageId": "om_…", "prompt": "…" }
  * ```
  *
  * Writers put it there atomically (write `<name>.tmp`, then rename to
@@ -26,6 +27,11 @@ export interface Kickoff {
   threadId?: string;
   senderId: string;
   senderName?: string;
+  /**
+   * Unset means unknown: the run then can't tell whom the 长任务完成提醒 may
+   * @-mention (never a bot) and a long run ends silently.
+   */
+  senderType?: 'user' | 'bot';
   /** The message the run's reply goes under. */
   originMessageId: string;
   prompt: string;
@@ -127,15 +133,48 @@ export function parseKickoff(text: string): Kickoff | undefined {
   if (!prompt || prompt.length > MAX_KICKOFF_PROMPT) return undefined;
   const threadId = str(r.threadId);
   const senderName = str(r.senderName);
+  const senderType = r.senderType === 'user' || r.senderType === 'bot' ? r.senderType : undefined;
   return {
     chatId,
     chatType: r.chatType === 'p2p' ? 'p2p' : 'group',
     ...(threadId ? { threadId } : {}),
     senderId,
     ...(senderName ? { senderName } : {}),
+    ...(senderType ? { senderType } : {}),
     originMessageId,
     prompt,
   };
+}
+
+/** The message a kickoff stands in for: its sender writing the prompt there. */
+export function kickoffMessage(kickoff: Kickoff, now: number = Date.now()): NormalizedMessage {
+  return {
+    messageId: kickoff.originMessageId,
+    chatId: kickoff.chatId,
+    chatType: kickoff.chatType,
+    ...(kickoff.threadId ? { threadId: kickoff.threadId } : {}),
+    senderId: kickoff.senderId,
+    ...(kickoff.senderName ? { senderName: kickoff.senderName } : {}),
+    // Person vs bot is only ever read off the raw event's sender; a synthetic
+    // message without one counts as neither.
+    ...(kickoff.senderType
+      ? {
+          raw: {
+            sender: {
+              sender_type: kickoff.senderType === 'bot' ? 'app' : 'user',
+              sender_id: { open_id: kickoff.senderId },
+            },
+          },
+        }
+      : {}),
+    content: kickoff.prompt,
+    rawContentType: 'text',
+    resources: [],
+    mentions: [],
+    mentionAll: false,
+    mentionedBot: true,
+    createTime: now,
+  } as NormalizedMessage;
 }
 
 /** The session scope the kickoff runs in — the same one a reply there would land in. */
