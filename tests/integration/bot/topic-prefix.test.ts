@@ -1,5 +1,5 @@
 import type { NormalizedMessage } from '@larksuite/channel';
-import { realpath } from 'node:fs/promises';
+import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
@@ -269,6 +269,47 @@ describe('自动开话题', () => {
     await h2.channel.handlers.message?.(message({ messageId: 'om_out', content: '看看' }));
     await waitFor(() => h2.agent.runOptions.length === 1);
     expect(h2.agent.runOptions[0]?.prompt ?? '').not.toContain('omt_out');
+  });
+});
+
+describe('技能前缀', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('hands the body of a skill named at the start of the message to the run', async () => {
+    const h = await createHarness({ chatMode: 'group' });
+    const config = join(h.tmp.root, 'claude-config');
+    await mkdir(join(config, 'skills', 'bro'), { recursive: true });
+    await writeFile(
+      join(config, 'skills', 'bro', 'SKILL.md'),
+      '---\nname: bro\ndisable-model-invocation: true\n---\n\nRestate your last message. Reply in Chinese.\n',
+    );
+    vi.stubEnv('CLAUDE_CONFIG_DIR', config);
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({ messageId: 'om_bro', rootId: 'om_r', parentId: 'om_r', threadId: 'omt_bro', content: '/bro' }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    const prompt = h.agent.runOptions[0]?.prompt ?? '';
+    expect(prompt).toContain('「/bro」是用户点名调用技能');
+    expect(prompt).toContain('Reply in Chinese.');
+    expect(prompt).not.toContain('disable-model-invocation');
+  });
+
+  it('adds nothing for a slash word that names no skill', async () => {
+    const h = await createHarness({ chatMode: 'group' });
+    vi.stubEnv('CLAUDE_CONFIG_DIR', join(h.tmp.root, 'claude-config-empty'));
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({ messageId: 'om_x', rootId: 'om_r', parentId: 'om_r', threadId: 'omt_x', content: '/nosuch 你好' }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 1, 5000);
+
+    expect(h.agent.runOptions[0]?.prompt ?? '').not.toContain('点名调用技能');
   });
 });
 

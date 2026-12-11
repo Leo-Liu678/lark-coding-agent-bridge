@@ -202,6 +202,8 @@ import {
   parseEditEvent,
   runForMessage,
 } from './edit';
+import { resolveSkillInvocations, skillInvocationInstruction } from './skill-invocation';
+import { nativeSkillFilesFor } from '../agent/native-skills';
 import { mediaPlaceholders } from './media-placeholders';
 import { planLongRunNotice, sendLongRunNotice, type LongRunRequester } from './long-run-notice';
 import {
@@ -2061,8 +2063,19 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   } else if (backgroundOrigins.take(scope).length > 0) {
     log.info('run', 'background-origins-dropped', { scope });
   }
+  const skillInvocations = await resolveSkillInvocations(
+    batch.map((m) => m.content),
+    [
+      ...nativeSkillFilesFor(agentKind),
+      ...(knowledge ? await knowledge.listSkills().catch(() => []) : []),
+    ],
+  );
+  if (skillInvocations.length > 0) {
+    log.info('run', 'skill-invoked', { scope, skills: skillInvocations.map((inv) => inv.name) });
+  }
   const instructions = [
     ...(restrictedChat ? [restrictedChatInstruction(restrictedChat)] : []),
+    ...skillInvocations.map(skillInvocationInstruction),
     ...(autoEffortPlan?.forcedLabel
       ? [
           `消息开头的「/${autoEffortPlan.forcedLabel}」是给 bridge 的档位指令，本轮已按这个档位运行；` +
